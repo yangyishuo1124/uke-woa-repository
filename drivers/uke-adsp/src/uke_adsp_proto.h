@@ -134,6 +134,12 @@ extern "C" {
 #define UKE_ADSP_QRTR_SERVLOC_PORT      1U
 #define UKE_ADSP_QRTR_TFTP_PORT         0x1000U
 #define UKE_ADSP_QRTR_TFTP_PORT_END     0x10FFU
+
+static inline int UkeAdspIsTftpPort(unsigned int port)
+{
+    return port >= UKE_ADSP_QRTR_TFTP_PORT && port <= UKE_ADSP_QRTR_TFTP_PORT_END;
+}
+
 #define UKE_ADSP_QRTR_PORT_CTRL         0xFFFFFFFEU
 #define UKE_ADSP_QRTR_NODE_BCAST        0xFFFFFFFFU
 
@@ -409,6 +415,8 @@ UINT32 UkeAdspReadCrashReason(
     char *outBuf,
     UINT32 outBufCap
 );
+
+UINT32 UkeAdspIsNonFatalUserPdCrash(UINT32 slaveVal, const char *crashReason);
 
 /* SMP2P (out=429 "master-kernel", in=443 "slave-kernel") */
 UINT32 UkeAdspSmp2pInit(

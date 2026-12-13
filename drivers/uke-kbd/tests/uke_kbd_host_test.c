@@ -4,6 +4,171 @@
 #include <string.h>
 #include "uke_kbd_proto.h"
 
+static void TestIdleRecoveryGate(int *passCount, int *failCount)
+{
+    int ok;
+
+    unsigned misses = 0U;
+    unsigned i;
+    assert(UkeKbdSlateAttemptDue(0U, 10000000ULL, 2500000ULL));
+    for (i = 1U; i < 4U; ++i) {
+        assert(!UkeKbdSlateAttemptDue(1U, 10000000ULL, i * 2500000ULL));
+    }
+    assert(UkeKbdSlateAttemptDue(1U, 10000000ULL, 10000000ULL));
+    assert(UkeKbdSlateAttemptDue(1U, 0ULL, 10000001ULL));
+    for (i = 0U; i < 12U; ++i) {
+        assert(UkeKbdElapsedSeconds(100ULL, 100ULL + i * 2500000ULL) < 3U);
+    }
+    assert(UkeKbdElapsedSeconds(100ULL, 30000100ULL) == 3U);
+    assert(UkeKbdElapsedSeconds(0ULL, 90000100ULL) == 0U);
+    assert(UkeKbdElapsedSeconds(101ULL, 100ULL) == 0U);
+    assert(UkeKbdLiveHall(1U, 0U, &misses));
+    for (i = 0U; i < 3U; ++i) assert(UkeKbdLiveHall(99U, 1U, &misses));
+    assert(!UkeKbdLiveHall(99U, 1U, &misses));
+    assert(UkeKbdLiveHall(1U, 0U, &misses) && misses == 0U);
+    assert(!UkeKbdLiveHall(2U, 1U, &misses));
+
+    /* Idle keyboard on a live link must never arm recovery. */
+    ok = (UkeKbdIdleRecoveryArmed(1, 1, 0, 0U, 0U) == UKE_KBD_IDLE_REC_NONE) &&
+         (UkeKbdIdleRecoveryArmed(1, 1, 0, UKE_KBD_IDLE_LINK_SILENT_SECONDS - 1U, 0U) == UKE_KBD_IDLE_REC_NONE);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+
+    /* A dropped Auth bit only arms after the debounce window. */
+    ok = (UkeKbdIdleRecoveryArmed(1, 1, 1, 0U, UKE_KBD_IDLE_AUTH_LOST_SECONDS - 1U) == UKE_KBD_IDLE_REC_NONE) &&
+         (UkeKbdIdleRecoveryArmed(1, 1, 1, 0U, UKE_KBD_IDLE_AUTH_LOST_SECONDS) == UKE_KBD_IDLE_REC_ARM);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+
+    /* A silent link arms regardless of the Auth bit. */
+    ok = (UkeKbdIdleRecoveryArmed(1, 1, 0, UKE_KBD_IDLE_LINK_SILENT_SECONDS, 0U) == UKE_KBD_IDLE_REC_ARM) &&
+         (UkeKbdIdleRecoveryArmed(1, 1, 1, UKE_KBD_IDLE_LINK_SILENT_SECONDS, 0U) == UKE_KBD_IDLE_REC_ARM);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+
+    /* Disconnected pogo or unfinished host init never arms. */
+    ok = (UkeKbdIdleRecoveryArmed(0, 1, 1, 999U, 999U) == UKE_KBD_IDLE_REC_NONE) &&
+         (UkeKbdIdleRecoveryArmed(1, 0, 1, 999U, 999U) == UKE_KBD_IDLE_REC_NONE);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+
+    /* Recovery step: an in-flight attempt or an unexpired interval never acts. */
+    ok = (UkeKbdIdleRecoveryStep(1, 1, 0) == UKE_KBD_IDLE_ACTION_NONE) &&
+         (UkeKbdIdleRecoveryStep(0, 0, 0) == UKE_KBD_IDLE_ACTION_NONE);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+
+    /* First attempts only re-authenticate; the failure streak escalates to one MCU reset. */
+    ok = (UkeKbdIdleRecoveryStep(0, 1, 0) == UKE_KBD_IDLE_ACTION_REAUTH) &&
+         (UkeKbdIdleRecoveryStep(0, 1, UKE_KBD_IDLE_RESET_AFTER_FAILURES - 1) == UKE_KBD_IDLE_ACTION_REAUTH) &&
+         (UkeKbdIdleRecoveryStep(0, 1, UKE_KBD_IDLE_RESET_AFTER_FAILURES) == UKE_KBD_IDLE_ACTION_RESET);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+}
+
+static void TestIdleSettlePartialReplies(int *passCount, int *failCount)
+{
+    int pending = 0;
+    int failures = 0;
+    int authCompleted = 0;
+    int action = UKE_KBD_IDLE_ACTION_NONE;
+    int ok;
+    int i;
+
+    /*
+     * A partial AUTH_START reply refreshes LastLinkActivityTick and disarms the
+     * gate without authenticating. The in-flight attempt and the failure streak
+     * must survive that traffic, otherwise repeated partial replies never reach
+     * the two-failure MCU reset threshold.
+     */
+    for (i = 0; i < 3; ++i) {
+        failures = UkeKbdIdleSettle(1, pending, 1, authCompleted, failures, &pending);
+        action = UkeKbdIdleRecoveryStep(pending, 1, failures);
+        pending = 1;       /* the re-auth attempt is now in flight */
+        authCompleted = 0; /* step 3 never completed */
+        failures = UkeKbdIdleSettle(0, pending, 1, authCompleted, failures, &pending);
+    }
+
+    ok = (failures >= (int)UKE_KBD_IDLE_RESET_AFTER_FAILURES) &&
+         (action == UKE_KBD_IDLE_ACTION_RESET) && (pending == 1);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+
+    /* A partial reply alone must never clear the streak or the in-flight marker. */
+    failures = UkeKbdIdleSettle(0, 1, 1, 0, 1, &pending);
+    ok = (failures == 1) && (pending == 1);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+
+    /* Real authentication recovery clears both. */
+    failures = UkeKbdIdleSettle(0, 1, 1, 1, 2, &pending);
+    ok = (failures == 0) && (pending == 0);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+
+    /* An armed sample resolves an in-flight attempt as exactly one failure. */
+    failures = UkeKbdIdleSettle(1, 1, 1, 0, 0, &pending);
+    ok = (failures == 1) && (pending == 0);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+
+    /* The timer may run repeatedly while the read worker is queued or blocked. */
+    failures = 0;
+    pending = 1;
+    for (i = 0; i < 4; ++i) {
+        failures = UkeKbdIdleSettle(1, pending, 0, 0, failures, &pending);
+    }
+    ok = (failures == 0) && (pending == 1) &&
+         (UkeKbdIdleRecoveryStep(pending, 1, failures) == UKE_KBD_IDLE_ACTION_NONE);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+
+    failures = UkeKbdIdleSettle(1, pending, 1, 0, failures, &pending);
+    ok = (failures == 1) && (pending == 0);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+
+    /* Completion wins even if the last status frame still predates auth. */
+    failures = UkeKbdIdleSettle(1, 1, 0, 1, 1, &pending);
+    ok = (failures == 0) && (pending == 0);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+
+    /* A subsequent fresh status with Auth clear remains observable as a loss. */
+    ok = (UkeKbdStatusAfterAuth(0x23U) == 0x27U) &&
+         ((UkeKbdStatusAfterAuth(0x23U) & 0x04U) != 0U) &&
+         ((0x23U & 0x04U) == 0U);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+}
+
+static void TestReauthRequestParse(int *passCount, int *failCount)
+{
+    uke_u8 frame[UKE_KBD_I2C_READ_LEN];
+    UKE_KBD_PARSED_REPORT rep;
+    UKE_KBD_VENDOR_INFO vi;
+    uke_u32 off;
+    int ok;
+
+    /* 0x38 0x80 0x24 with 0x64 = explicit REAUTH request. */
+    memset(frame, 0, sizeof(frame));
+    memset(&vi, 0, sizeof(vi));
+    frame[0] = 0x57U; frame[1] = 0x40U; frame[2] = 0x39U;
+    frame[3] = 0x22U; frame[4] = 0x31U; frame[5] = 0x38U; frame[6] = 0x80U;
+    frame[7] = 0x24U; frame[8] = 0x01U; frame[9] = 0x64U;
+    off = UKE_KBD_I2C_FRAME_HDR_LEN;
+    ok = (UkeKbdParseI2cFrameNext(frame, sizeof(frame), &off, &rep, &vi) == 0) &&
+         (vi.HasReauthRequest == 1U) && (vi.ReauthRequestVal == 0x64U);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+
+    /* 0x38 0x80 0x24 with 0x01 = explicit INIT request. */
+    memset(frame, 0, sizeof(frame));
+    memset(&vi, 0, sizeof(vi));
+    frame[0] = 0x57U; frame[1] = 0x40U; frame[2] = 0x39U;
+    frame[3] = 0x22U; frame[4] = 0x31U; frame[5] = 0x38U; frame[6] = 0x80U;
+    frame[7] = 0x24U; frame[8] = 0x01U; frame[9] = 0x01U;
+    off = UKE_KBD_I2C_FRAME_HDR_LEN;
+    ok = (UkeKbdParseI2cFrameNext(frame, sizeof(frame), &off, &rep, &vi) == 0) &&
+         (vi.HasReauthRequest == 1U) && (vi.ReauthRequestVal == 0x01U);
+    if (ok) { (*passCount)++; } else { (*failCount)++; }
+    frame[9] = 0xFFU;
+    memset(&vi, 0, sizeof(vi));
+    off = UKE_KBD_I2C_FRAME_HDR_LEN;
+    (void)UkeKbdParseI2cFrameNext(frame, sizeof(frame), &off, &rep, &vi);
+    assert(!vi.HasReauthRequest);
+    frame[9] = 0x64U;
+    frame[8] = 0U;
+    off = UKE_KBD_I2C_FRAME_HDR_LEN;
+    (void)UkeKbdParseI2cFrameNext(frame, sizeof(frame), &off, &rep, &vi);
+    assert(!vi.HasReauthRequest);
+}
+
 static void TestInputRelease(void)
 {
     const uke_u8 keyboard[UKE_KBD_REPORT_LEN_KBD] = { UKE_KBD_REPORT_ID_KBD, 0x02U, 0U, 0x04U };
@@ -870,30 +1035,6 @@ static void TestWinCtrlBacklightCombo(int *passCount, int *failCount)
 
 int main(void)
 {
-    uke_u32 guard = UKE_KBD_IRQ_CONFIRM_TICKS;
-    for (uke_u32 i = 1U; i < UKE_KBD_IRQ_CONFIRM_TICKS; ++i) {
-        if (UkeKbdIrqGuardStep(&guard, 1, 1) != UKE_KBD_IRQ_GUARD_AGAIN) {
-            return 1;
-        }
-    }
-    if (UkeKbdIrqGuardStep(&guard, 1, 1) != UKE_KBD_IRQ_GUARD_READ ||
-        UkeKbdIrqGuardStep(&guard, 1, 1) != UKE_KBD_IRQ_GUARD_STOP) {
-        return 1;
-    }
-    guard = UKE_KBD_IRQ_CONFIRM_TICKS;
-    if (UkeKbdIrqGuardStep(&guard, 0, 1) != UKE_KBD_IRQ_GUARD_STOP || guard != 0U) {
-        return 1;
-    }
-    if (!UkeKbdIrqCheckNeeded(1, 1, 1, 0) ||
-        !UkeKbdIrqCheckNeeded(1, 0, 0, 0) ||
-        !UkeKbdIrqCheckNeeded(1, 0, 1, 1) ||
-        UkeKbdIrqCheckNeeded(1, 0, 1, 0) ||
-        UkeKbdIrqCheckNeeded(0, 1, 0, 1) ||
-        UKE_KBD_IRQ_CONFIRM_TICKS != 8U) {
-        fprintf(stderr, "FAIL: GPIO guard eligibility and bounded window\n");
-        return 1;
-    }
-
     UKE_KBD_PARSED_REPORT rep;
     uke_u8 pkt[68];
     uke_u8 feat[UKE_KBD_TP_FEATURE_LEN];
@@ -1044,11 +1185,14 @@ int main(void)
         int extFail = 0;
         TestNanosicAuditExtensions(&extPass, &extFail);
         TestHealthWatchdog(&extPass, &extFail);
+        TestIdleRecoveryGate(&extPass, &extFail);
+        TestIdleSettlePartialReplies(&extPass, &extFail);
+        TestReauthRequestParse(&extPass, &extFail);
         TestInputRelease();
         TestSlateModeLogic(&extPass, &extFail);
         TestNativeBacklightProto(&extPass, &extFail);
         TestWinCtrlBacklightCombo(&extPass, &extFail);
-        if (extFail != 0 || extPass != 30) {
+        if (extFail != 0 || extPass != 46) {
             printf("UKE_KBD_HOST_TEST=FAIL (extPass=%d extFail=%d)\n", extPass, extFail);
             return 1;
         }

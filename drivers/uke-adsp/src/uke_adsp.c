@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 #pragma warning(push)
 #pragma warning(disable: 4324)
-#include <ntddk.h>
+#include <ntifs.h>
 #include <wdf.h>
 #include <wdmsec.h>
 #pragma warning(pop)
 
 #include "../../common/include/uke/ipcc_lpass.h"
 #include "uke_adsp_proto.h"
+#include "uke_adsp_idle.h"
 #include "uke_adsp_fastrpc.h"
 #include "uke_adsp_recovery.h"
 #include "uke_wpss_hw.h"
@@ -97,9 +98,14 @@ typedef struct _UKE_ADSP_CTX {
     KSPIN_LOCK       RingLock;
     KEVENT           GlinkRxEvent[UKE_ADSP_MAX_CHANNELS];
     KEVENT           QrtrRxEvent;
+    KEVENT           SscRxEvent;
+    KEVENT           TftpRxEvent;
     KEVENT           StopEvent;
     KEVENT           FatalEvent;
     KEVENT           WakeEvent;
+    PVOID            DisplayRegistration;
+    volatile LONG    DisplayOff;
+    PCALLBACK_OBJECT PmicNotification;
     volatile LONG    IpccProvider;
     volatile LONG    IpccWakeCount;
     volatile LONG    IpccActiveCalls;
@@ -180,10 +186,12 @@ typedef struct _UKE_ADSP_CTX {
     UINT32           HandoverDone;
     UINT32           BootTimeMs;
     UINT32           AlreadyRunning;
+    UINT32           UserPdFatalSeen;
     UINT32           LastFlushedStage;
     UINT32           LastFlushedUpMask;
     UINT32           LastFlushedSvcCnt;
     UINT32           LastFlushedApm;
+    UINT32           LastFlushedUserPdFatal;
     char             CrashReason[96];
 } UKE_ADSP_CTX, *PUKE_ADSP_CTX;
 
@@ -235,6 +243,52 @@ static VOID UkeAdspWaitTransport(_In_ PUKE_ADSP_CTX Ctx, _In_opt_ PKEVENT Comple
     timeout.QuadPart = -((LONGLONG)Ms * 10000LL);
     (void)KeWaitForMultipleObjects(Completion != NULL ? 3U : 2U, events, WaitAny,
                                    Executive, KernelMode, FALSE, &timeout, NULL);
+}
+
+typedef struct _UKE_ADSP_RX_WAIT {
+    KEVENT Cancelled;
+} UKE_ADSP_RX_WAIT, *PUKE_ADSP_RX_WAIT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(UKE_ADSP_RX_WAIT, UkeAdspGetRxWait);
+
+static EVT_WDF_REQUEST_CANCEL UkeAdspCancelRxWait;
+static VOID UkeAdspCancelRxWait(WDFREQUEST Request)
+{
+    WdfObjectReference(Request);
+    KeSetEvent(&UkeAdspGetRxWait(Request)->Cancelled, IO_NO_INCREMENT, FALSE);
+    WdfObjectDereference(Request);
+}
+
+static NTSTATUS UkeAdspMarkRxWait(WDFREQUEST Request, PUKE_ADSP_RX_WAIT *Wait)
+{
+    WDF_OBJECT_ATTRIBUTES attrs;
+    NTSTATUS status;
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, UKE_ADSP_RX_WAIT);
+    status = WdfObjectAllocateContext(Request, &attrs, (PVOID *)Wait);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    KeInitializeEvent(&(*Wait)->Cancelled, NotificationEvent, FALSE);
+    return WdfRequestMarkCancelableEx(Request, UkeAdspCancelRxWait);
+}
+
+static NTSTATUS UkeAdspUnmarkRxWait(WDFREQUEST Request, PUKE_ADSP_RX_WAIT Wait, NTSTATUS Status)
+{
+    if (WdfRequestUnmarkCancelable(Request) == STATUS_CANCELLED) {
+        (void)KeWaitForSingleObject(&Wait->Cancelled, Executive, KernelMode, FALSE, NULL);
+        return STATUS_CANCELLED;
+    }
+    return Status;
+}
+
+static VOID UkeAdspWaitForRx(PUKE_ADSP_CTX Ctx, PKEVENT Ready, PUKE_ADSP_RX_WAIT Wait,
+                            PLARGE_INTEGER Timeout)
+{
+    PVOID events[] = {&Ctx->StopEvent, &Ctx->FatalEvent, &Wait->Cancelled, Ready};
+    KWAIT_BLOCK waitBlocks[ARRAYSIZE(events)];
+    (void)KeWaitForMultipleObjects(ARRAYSIZE(events), events, WaitAny, Executive, KernelMode,
+                                   FALSE, Timeout, waitBlocks);
 }
 
 static UINT64 UkeAdspNowUs(_In_opt_ void *UserCtx)
@@ -346,6 +400,7 @@ static VOID UkeAdspFlushTelemetry(_In_ PUKE_ADSP_CTX Ctx)
     UkeAdspWriteRegDword(L"AdspHandoverDone", Ctx->HandoverDone);
     UkeAdspWriteRegDword(L"AdspBootTimeMs", Ctx->BootTimeMs);
     UkeAdspWriteRegDword(L"AdspAlreadyRunning", Ctx->AlreadyRunning);
+    UkeAdspWriteRegDword(L"AdspUserPdFatal", Ctx->UserPdFatalSeen);
     UkeAdspWriteRegDword(L"AdspGlinkVerAgreed", Ctx->Glink.VersionAgreed);
     UkeAdspWriteRegDword(L"AdspGlinkRxMsgs", Ctx->Glink.RxMsgs);
     UkeAdspWriteRegDword(L"AdspGlinkTxMsgs", Ctx->Glink.TxMsgs);
@@ -364,10 +419,11 @@ static VOID UkeAdspFlushTelemetry(_In_ PUKE_ADSP_CTX Ctx)
     if (Ctx->Glink.UnknownNames[0] != '\0') {
         UkeAdspWriteRegAnsi(L"AdspUnknownNames", Ctx->Glink.UnknownNames);
     }
-    Ctx->LastFlushedStage  = Ctx->Stage;
-    Ctx->LastFlushedUpMask = UkeAdspGlinkGetUpMask(&Ctx->Glink);
-    Ctx->LastFlushedSvcCnt = Ctx->Qrtr.RemoteSvcCount;
-    Ctx->LastFlushedApm    = Ctx->ApmSpfReady;
+    Ctx->LastFlushedStage       = Ctx->Stage;
+    Ctx->LastFlushedUpMask      = UkeAdspGlinkGetUpMask(&Ctx->Glink);
+    Ctx->LastFlushedSvcCnt      = Ctx->Qrtr.RemoteSvcCount;
+    Ctx->LastFlushedApm         = Ctx->ApmSpfReady;
+    Ctx->LastFlushedUserPdFatal = Ctx->UserPdFatalSeen;
 }
 
 /* Called under GlinkLock. The caller publishes registry telemetry after releasing it. */
@@ -375,14 +431,33 @@ static BOOLEAN UkeAdspLatchFatalLocked(_Inout_ PUKE_ADSP_CTX Ctx, _In_ UINT32 Sl
 {
     KIRQL irql;
     UINT32 i;
+    char reasonBuf[sizeof(Ctx->CrashReason)] = { 0 };
 
+    if (Ctx->Glink.Fatal != 0U || (SlaveVal & UKE_ADSP_SMP2P_BIT_FATAL) == 0U) {
+        return FALSE;
+    }
+    /*
+     * On SM7675 handover boots, the ADSP Sensor Hub user PD (qsh_process /
+     * sns_registry) can assert SMP2P FATAL (e.g. slaveVal=0x107) while the
+     * ADSP root kernel, AudioReach APM SPF, and PMIC GLINK remain alive
+     * (SMP2P READY still set). Preserve GLINK channels so Audio and Battery
+     * are not taken down by a Sensor user-PD fault.
+     */
+    (void)UkeAdspReadCrashReason(Ctx->SmemBase, UKE_ADSP_SMEM_SPAN, reasonBuf, sizeof(reasonBuf));
+    if (UkeAdspIsNonFatalUserPdCrash(SlaveVal, reasonBuf) != 0U) {
+        Ctx->SlaveKernelVal = SlaveVal;
+        Ctx->UserPdFatalSeen = 1U;
+        RtlCopyMemory(Ctx->CrashReason, reasonBuf, sizeof(Ctx->CrashReason));
+        return FALSE;
+    }
     if (UkeAdspGlinkObserveFatal(&Ctx->Glink, SlaveVal) == 0U) {
         return FALSE;
     }
     Ctx->SlaveKernelVal = SlaveVal;
     Ctx->LastError = 0x4001U;
-    (void)UkeAdspReadCrashReason(Ctx->SmemBase, UKE_ADSP_SMEM_SPAN, Ctx->CrashReason, sizeof(Ctx->CrashReason));
-    if (Ctx->CrashReason[0] == '\0') {
+    if (reasonBuf[0] != '\0') {
+        RtlCopyMemory(Ctx->CrashReason, reasonBuf, sizeof(Ctx->CrashReason));
+    } else {
         static const char reason[] = "ADSP signaled SMP2P FATAL without a crash reason";
         RtlCopyMemory(Ctx->CrashReason, reason, sizeof(reason));
     }
@@ -400,6 +475,13 @@ static BOOLEAN UkeAdspLatchFatalLocked(_Inout_ PUKE_ADSP_CTX Ctx, _In_ UINT32 Sl
     UkeAdspRecoveryOnGlinkDisconnect(&Ctx->Recovery, 0U);
     KeReleaseSpinLock(&Ctx->RingLock, irql);
     KeSetEvent(&Ctx->FatalEvent, IO_NO_INCREMENT, FALSE);
+    for (i = 0U; i < UKE_ADSP_MAX_CHANNELS; ++i) {
+        KeSetEvent(&Ctx->GlinkRxEvent[i], IO_NO_INCREMENT, FALSE);
+    }
+    for (i = 0U; i < UKE_FASTRPC_SLOT_COUNT; ++i) {
+        KeSetEvent(&Ctx->FastRpcDone[i], IO_NO_INCREMENT, FALSE);
+    }
+    KeSetEvent(&Ctx->QrtrRxEvent, IO_NO_INCREMENT, FALSE);
     return TRUE;
 }
 
@@ -710,6 +792,17 @@ static UINT32 UkeAdspQrtrTxCb(_In_opt_ void *UserCtx, _In_ const UINT8 *Wire, _I
     return UkeAdspGlinkTrySend(&ctx->Glink, UKE_ADSP_CH_IPCRTR, Wire, WireLen);
 }
 
+static PKEVENT UkeAdspQrtrEvent(PUKE_ADSP_CTX Ctx, UINT32 Port)
+{
+    if (Port == 0x3100U) { /* SensorsCx SSC client */
+        return &Ctx->SscRxEvent;
+    }
+    if (UkeAdspIsTftpPort(Port)) { /* server and per-transfer ports */
+        return &Ctx->TftpRxEvent;
+    }
+    return &Ctx->QrtrRxEvent;
+}
+
 static VOID UkeAdspOnQrtrData(
     _In_opt_ void *UserCtx,
     _In_ const UKE_ADSP_QRTR_HDR *Hdr,
@@ -741,7 +834,7 @@ static VOID UkeAdspOnQrtrData(
         ctx->QrtrRingCount++;
     }
     KeReleaseSpinLock(&ctx->RingLock, oldIrql);
-    KeSetEvent(&ctx->QrtrRxEvent, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(UkeAdspQrtrEvent(ctx, Hdr->DstPort), IO_NO_INCREMENT, FALSE);
 }
 
 static VOID UkeAdspOnGlinkState(_In_opt_ void *ClientCtx, _In_ UINT32 ChIdx, _In_ UINT32 IsUp)
@@ -848,6 +941,14 @@ static VOID UkeAdspOnGlinkRx(_In_opt_ void *ClientCtx, _In_ UINT32 ChIdx, _In_ c
     }
     KeReleaseSpinLock(&ctx->RingLock, oldIrql);
     KeSetEvent(&ctx->GlinkRxEvent[ChIdx], IO_NO_INCREMENT, FALSE);
+    if (ChIdx == UKE_ADSP_CH_PMIC_RTR && ctx->PmicNotification != NULL) {
+        UINT32 owner = UkeAdspPmicUnsolicited(Data, Len);
+        if (owner != 0U) {
+            ULONG cci = owner == UKE_ADSP_PMIC_UCSI_OWNER && Len >= 16U
+                ? UkeAdspPmicReadLe32(Data + 12U) : 0U;
+            ExNotifyCallback(ctx->PmicNotification, (PVOID)(ULONG_PTR)owner, (PVOID)(ULONG_PTR)cci);
+        }
+    }
 }
 
 /* =========================================================================
@@ -1210,6 +1311,39 @@ static NTSTATUS UkeAdspOpenIpccCallback(PCWSTR Path, PCALLBACK_OBJECT *Object)
     return ExCreateCallback(Object, &attrs, TRUE, TRUE);
 }
 
+static const GUID kConsoleDisplayState = {
+    0x6fe69556u, 0x704au, 0x47a0u, {0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u}
+};
+
+static NTSTATUS UkeAdspDisplayChanged(LPCGUID Guid, PVOID Value, ULONG Length, PVOID Context)
+{
+    PUKE_ADSP_CTX ctx = Context;
+
+    UNREFERENCED_PARAMETER(Guid);
+    if (Value == NULL || Length < sizeof(ULONG)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    InterlockedExchange(&ctx->DisplayOff, *(const ULONG *)Value == 0U);
+    KeSetEvent(&ctx->WakeEvent, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
+
+/* 1 = enumerate, 2 = open, 3 = query interface, 4 = register.
+ * The OS can return success with an empty list or a missing callback.
+ * Preserve that status alongside the effective failure for diagnostics. */
+static NTSTATUS UkeAdspArbConnectDiag(_Inout_ PUKE_ARB_CLIENT_SESSION Session)
+{
+    ULONG step;
+    NTSTATUS raw;
+    NTSTATUS status = UkeArbClientConnectEx(Session, &GUID_UKE_ARB_CLIENT_ADSP, "uke-adsp", &step, &raw);
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        UkeAdspWriteRegDword(L"AdspArbFailStep", step);
+        UkeAdspWriteRegDword(L"AdspArbStatus", (ULONG)raw);
+        UkeAdspWriteRegDword(L"AdspArbResult", (ULONG)status);
+    }
+    return status;
+}
+
 static KSTART_ROUTINE UkeAdspWorkerThread;
 static VOID UkeAdspWorkerThread(_In_ PVOID StartContext)
 {
@@ -1223,13 +1357,27 @@ static VOID UkeAdspWorkerThread(_In_ PVOID StartContext)
     ULONG lastWakeCount = 0;
     LONG lastOnline = -1;
     ULONGLONG nextIpccTelemetry = 0;
+    ULONGLONG lastActivity = UkeAdspNowMs();
+    LONG activityWakeCount = ctx->IpccWakeCount;
+    LONG activityProvider = 0;
+    UINT32 txMsgs = 0U, rxMsgs = 0U, lastSlaveVal = 0U;
+    BOOLEAN eventSeen = FALSE;
+    ULONG lastPollMs = 0U;
 
-    if (!ctx->Arb.Connected) {
-        NTSTATUS arbSt = UkeArbClientConnectWithRetry(&ctx->Arb, &GUID_UKE_ARB_CLIENT_ADSP, "uke-adsp", 15000U);
-        if (!NT_SUCCESS(arbSt)) {
-            ctx->LastError = (UINT32)arbSt;
-            UkeAdspFlushTelemetry(ctx);
-            PsTerminateSystemThread(arbSt);
+    while (!ctx->Arb.Connected) {
+        NTSTATUS arbSt = UkeAdspArbConnectDiag(&ctx->Arb);
+        if (NT_SUCCESS(arbSt)) {
+            break;
+        }
+        ctx->LastError = (UINT32)arbSt;
+        UkeAdspFlushTelemetry(ctx);
+        if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0) {
+            PsTerminateSystemThread(STATUS_CANCELLED);
+            return;
+        }
+        timeout.QuadPart = -500LL * 10000LL; /* 500 ms */
+        if (KeWaitForSingleObject(&ctx->StopEvent, Executive, KernelMode, FALSE, &timeout) == STATUS_WAIT_0) {
+            PsTerminateSystemThread(STATUS_CANCELLED);
             return;
         }
     }
@@ -1247,18 +1395,31 @@ static VOID UkeAdspWorkerThread(_In_ PVOID StartContext)
     while (UkeAdspTransportRunning(ctx)) {
         ULONG waitMs;
         ULONGLONG now = UkeAdspNowMs();
+        LONG provider = InterlockedCompareExchange(&ctx->IpccProvider, 0, 0);
+        LONG wakes = InterlockedCompareExchange(&ctx->IpccWakeCount, 0, 0);
+
+        if (provider != activityProvider) {
+            activityProvider = provider;
+            eventSeen = FALSE;
+            lastActivity = now;
+        }
+        if (wakes != activityWakeCount) {
+            activityWakeCount = wakes;
+            eventSeen = provider != 0;
+            lastActivity = now;
+        }
         if (subscription != NULL && ctx->IpccProvider == 0 && now >= nextSubscription) {
             nextSubscription = now + 50U;
             ExNotifyCallback(requests, (PVOID)(ULONG_PTR)UKE_IPCC_LPASS_SUBSCRIBE, NULL);
         }
         {
             LONG online = InterlockedCompareExchange(&ctx->IpccProvider, 0, 0);
-            ULONG wakes = (ULONG)InterlockedCompareExchange(&ctx->IpccWakeCount, 0, 0);
-            if (online != lastOnline || (wakes != lastWakeCount && now >= nextIpccTelemetry)) {
+            ULONG wakeTotal = (ULONG)wakes;
+            if (online != lastOnline || (wakeTotal != lastWakeCount && now >= nextIpccTelemetry)) {
                 UkeAdspWriteRegDword(L"AdspIpccProviderOnline", (ULONG)online);
-                UkeAdspWriteRegDword(L"AdspIpccWakeCount", wakes);
+                UkeAdspWriteRegDword(L"AdspIpccWakeCount", wakeTotal);
                 lastOnline = online;
-                lastWakeCount = wakes;
+                lastWakeCount = wakeTotal;
                 nextIpccTelemetry = now + 1000U;
             }
         }
@@ -1290,13 +1451,21 @@ static VOID UkeAdspWorkerThread(_In_ PVOID StartContext)
                 ctx->Stage = 11U;
             }
             UkeAdspTrySendApmSpfQuery(ctx);
+            if (txMsgs != ctx->Glink.TxMsgs || rxMsgs != ctx->Glink.RxMsgs ||
+                (found != 0U && slaveVal != lastSlaveVal)) {
+                txMsgs = ctx->Glink.TxMsgs;
+                rxMsgs = ctx->Glink.RxMsgs;
+                lastSlaveVal = slaveVal;
+                lastActivity = now;
+            }
             upMask = UkeAdspGlinkGetUpMask(&ctx->Glink);
             WdfWaitLockRelease(ctx->GlinkLock);
 
             if (ctx->Stage != ctx->LastFlushedStage ||
                 upMask != ctx->LastFlushedUpMask ||
                 ctx->Qrtr.RemoteSvcCount != ctx->LastFlushedSvcCnt ||
-                ctx->ApmSpfReady != ctx->LastFlushedApm) {
+                ctx->ApmSpfReady != ctx->LastFlushedApm ||
+                ctx->UserPdFatalSeen != ctx->LastFlushedUserPdFatal) {
                 UkeAdspFlushTelemetry(ctx);
             }
             if (moreRx) {
@@ -1304,8 +1473,16 @@ static VOID UkeAdspWorkerThread(_In_ PVOID StartContext)
             }
         }
 
-        waitMs = UkeIpccLpassWaitMs(ctx->ApmSpfReady != 0U, ctx->IpccActiveCalls != 0,
-                                    ctx->IpccProvider != 0);
+        if (ctx->IpccActiveCalls != 0) {
+            lastActivity = now;
+        }
+        waitMs = UkeAdspIdleWaitMs(
+            UkeIpccLpassWaitMs(ctx->ApmSpfReady != 0U, ctx->IpccActiveCalls != 0, provider != 0),
+            now - lastActivity, ctx->DisplayOff, eventSeen);
+        if (lastPollMs != waitMs && (waitMs >= 250U || lastPollMs >= 250U)) {
+            UkeAdspWriteRegDword(L"AdspIdlePollMs", waitMs);
+        }
+        lastPollMs = waitMs;
         timeout.QuadPart = -(LONGLONG)waitMs * 10000LL;
         if (KeWaitForMultipleObjects(2U, waitObjs, WaitAny, Executive, KernelMode, FALSE,
                                      &timeout, NULL) == STATUS_WAIT_0) {
@@ -1421,9 +1598,7 @@ static BOOLEAN UkeAdspPopQrtrMsg(_In_ PUKE_ADSP_CTX Ctx, _In_ UINT32 LocalPort, 
         UINT32 idx = (Ctx->QrtrRingHead + i) % UKE_ADSP_QRTR_RING_DEPTH;
         UKE_ADSP_QRTR_RX_SLOT *s = &Ctx->QrtrRing[idx];
         BOOLEAN portMatch = (LocalPort == 0U) || (s->LocalPort == LocalPort) ||
-                            (LocalPort == UKE_ADSP_QRTR_TFTP_PORT &&
-                             s->LocalPort >= UKE_ADSP_QRTR_TFTP_PORT &&
-                             s->LocalPort <= UKE_ADSP_QRTR_TFTP_PORT_END);
+                            (LocalPort == UKE_ADSP_QRTR_TFTP_PORT && UkeAdspIsTftpPort(s->LocalPort));
         if (portMatch) {
             UINT32 j;
             RtlZeroMemory(OutIo, sizeof(*OutIo));
@@ -1849,8 +2024,21 @@ static NTSTATUS UkeAdspFastRpcDoInvoke(
         }
     }
 
+    PUKE_ADSP_RX_WAIT rxWait = NULL;
+    BOOLEAN passiveListener = FALSE;
+    if (isListener && infiniteWait && Request != NULL) {
+        status = UkeAdspMarkRxWait(Request, &rxWait);
+        if (!NT_SUCCESS(status)) {
+            goto done;
+        }
+        passiveListener = TRUE;
+        InterlockedDecrement(&Ctx->IpccActiveCalls);
+        status = STATUS_IO_TIMEOUT;
+    }
+
     while (UkeAdspTransportRunning(Ctx)) {
-        if (Request != NULL && WdfRequestIsCanceled(Request)) {
+        if ((passiveListener && KeReadStateEvent(&rxWait->Cancelled) != 0) ||
+            (!passiveListener && Request != NULL && WdfRequestIsCanceled(Request))) {
             status = STATUS_CANCELLED;
             break;
         }
@@ -1881,7 +2069,15 @@ static NTSTATUS UkeAdspFastRpcDoInvoke(
         if (!infiniteWait && UkeAdspNowMs() >= deadline) {
             break;
         }
-        UkeAdspWaitTransport(Ctx, &Ctx->FastRpcDone[slotIndex], 10U);
+        if (passiveListener) {
+            UkeAdspWaitForRx(Ctx, &Ctx->FastRpcDone[slotIndex], rxWait, NULL);
+        } else {
+            UkeAdspWaitTransport(Ctx, &Ctx->FastRpcDone[slotIndex], 10U);
+        }
+    }
+    if (passiveListener) {
+        InterlockedIncrement(&Ctx->IpccActiveCalls);
+        status = UkeAdspUnmarkRxWait(Request, rxWait, status);
     }
     if (status != STATUS_SUCCESS && InterlockedCompareExchange(&Ctx->Stopping, 0, 0) != 0) {
         status = STATUS_CANCELLED;
@@ -1940,6 +2136,7 @@ static VOID EvtIoDeviceControl(
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     size_t info = 0U;
     BOOLEAN transport = IoControlCode != IOCTL_UKE_ADSP_GET_STATUS;
+    BOOLEAN active = transport && IoControlCode != IOCTL_UKE_ADSP_QRTR_RECV;
 
     UNREFERENCED_PARAMETER(InputBufferLength);
     UNREFERENCED_PARAMETER(OutputBufferLength);
@@ -1959,7 +2156,7 @@ static VOID EvtIoDeviceControl(
             WdfRequestComplete(Request, STATUS_DEVICE_NOT_CONNECTED);
             return;
         }
-        if (InterlockedIncrement(&ctx->IpccActiveCalls) == 1) {
+        if (active && InterlockedIncrement(&ctx->IpccActiveCalls) == 1) {
             KeSetEvent(&ctx->WakeEvent, IO_NO_INCREMENT, FALSE);
         }
     }
@@ -2201,10 +2398,17 @@ static VOID EvtIoDeviceControl(
         }
         if (NT_SUCCESS(status)) {
             UINT32 port = inIo->LocalPort;
+            PKEVENT ready = UkeAdspQrtrEvent(ctx, port);
+            BOOLEAN infinite = port == UKE_ADSP_QRTR_TFTP_PORT && inIo->TimeoutMs == MAXULONG;
             ULONGLONG deadline = UkeAdspNowMs() + (ULONGLONG)UkeAdspClampTimeoutMs(inIo->TimeoutMs, 500U);
+            PUKE_ADSP_RX_WAIT wait;
+            status = UkeAdspMarkRxWait(Request, &wait);
+            if (!NT_SUCCESS(status)) {
+                break;
+            }
             status = STATUS_IO_TIMEOUT;
             while (UkeAdspTransportRunning(ctx)) {
-                if (WdfRequestIsCanceled(Request)) {
+                if (KeReadStateEvent(&wait->Cancelled) != 0) {
                     status = STATUS_CANCELLED;
                     break;
                 }
@@ -2213,10 +2417,27 @@ static VOID EvtIoDeviceControl(
                     info = sizeof(*outIo);
                     break;
                 }
-                if (UkeAdspNowMs() >= deadline) {
+                if (infinite) {
+                    UkeAdspWaitForRx(ctx, ready, wait, NULL);
+                    continue;
+                }
+                ULONGLONG now = UkeAdspNowMs();
+                if (now >= deadline) {
                     break;
                 }
-                UkeAdspWaitTransport(ctx, &ctx->QrtrRxEvent, 5U);
+                LARGE_INTEGER remaining;
+                /* The two system services have dedicated events. Keep a bounded
+                 * sweep for other ports that still share the legacy event. */
+                ULONG ms = (ULONG)(deadline - now);
+                if (ready == &ctx->QrtrRxEvent && ms > 5U) {
+                    ms = 5U;
+                }
+                remaining.QuadPart = -(LONGLONG)ms * 10000LL;
+                UkeAdspWaitForRx(ctx, ready, wait, &remaining);
+            }
+            status = UkeAdspUnmarkRxWait(Request, wait, status);
+            if (!NT_SUCCESS(status)) {
+                info = 0U;
             }
             if (status != STATUS_SUCCESS && InterlockedCompareExchange(&ctx->Stopping, 0, 0) != 0) {
                 status = STATUS_CANCELLED;
@@ -2357,8 +2578,10 @@ static VOID EvtIoDeviceControl(
         break;
     }
 
-    if (transport) {
+    if (active) {
         InterlockedDecrement(&ctx->IpccActiveCalls);
+    }
+    if (transport) {
         if (KeReadStateEvent(&ctx->FatalEvent) != 0) {
             status = STATUS_IO_DEVICE_ERROR;
             info = 0U;
@@ -2435,6 +2658,13 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     InterlockedExchange(&ctx->FastRpcSawPeer, 0);
     ctx->FastRpcPeerTraceCount = 0U;
     InterlockedExchange(&ctx->Stopping, 0);
+    if (ctx->PmicNotification == NULL) {
+        (void)UkeAdspOpenIpccCallback(UKE_ADSP_PMIC_NOTIFICATION_CALLBACK, &ctx->PmicNotification);
+    }
+    if (ctx->DisplayRegistration == NULL) {
+        (void)PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(Device),
+            &kConsoleDisplayState, UkeAdspDisplayChanged, ctx, &ctx->DisplayRegistration);
+    }
     KeClearEvent(&ctx->StopEvent);
     KeClearEvent(&ctx->WakeEvent);
     UKE_TRACE_POWER(g_UkeAdspTrace, "D0Entry", (ULONG)PreviousState, STATUS_SUCCESS);
@@ -2448,14 +2678,15 @@ static NTSTATUS EvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
         return st;
     }
     st = ObReferenceObjectByHandle(hThread, SYNCHRONIZE, *PsThreadType, KernelMode, (PVOID *)&ctx->WorkerThread, NULL);
-    ZwClose(hThread);
     if (!NT_SUCCESS(st)) {
         ctx->WorkerThread = NULL;
         InterlockedExchange(&ctx->Stopping, 1);
         KeSetEvent(&ctx->StopEvent, IO_NO_INCREMENT, FALSE);
-        return st;
+        /* Failed D0Entry can immediately release the mapped hardware. */
+        (void)ZwWaitForSingleObject(hThread, FALSE, NULL);
     }
-    return STATUS_SUCCESS;
+    ZwClose(hThread);
+    return st;
 }
 
 static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
@@ -2496,10 +2727,6 @@ static NTSTATUS EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
         }
         ctx->QrtrRingHead  = 0U;
         ctx->QrtrRingCount = 0U;
-        ctx->Recovery.DspEpoch++;
-        if (ctx->Recovery.DspEpoch == 0U) {
-            ctx->Recovery.DspEpoch = 1U;
-        }
         KeReleaseSpinLock(&ctx->RingLock, oldIrql);
     }
     UKE_TRACE_POWER(g_UkeAdspTrace, "D0Exit", (ULONG)TargetState, STATUS_SUCCESS);
@@ -2568,6 +2795,14 @@ static NTSTATUS EvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIS
     PUKE_ADSP_CTX ctx = UkeAdspGetCtx(Device);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
+    if (ctx->DisplayRegistration != NULL) {
+        (void)PoUnregisterPowerSettingCallback(ctx->DisplayRegistration);
+        ctx->DisplayRegistration = NULL;
+    }
+    if (ctx->PmicNotification != NULL) {
+        ObDereferenceObject(ctx->PmicNotification);
+        ctx->PmicNotification = NULL;
+    }
     UkeAdspFastRpcTeardownSmmu(ctx);
     RtlZeroMemory(ctx->FastRpcSlots, sizeof(ctx->FastRpcSlots));
 
@@ -2651,6 +2886,8 @@ static NTSTATUS EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
         }
     }
     KeInitializeEvent(&ctx->QrtrRxEvent, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&ctx->SscRxEvent, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&ctx->TftpRxEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&ctx->StopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&ctx->FatalEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&ctx->WakeEvent, SynchronizationEvent, FALSE);

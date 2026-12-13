@@ -140,11 +140,11 @@ typedef struct _UKE_FS19XX_PRESET_TABLE {
 
 #define UKE_AUDIO_MIC_MAP_SEL_LEGACY    0U
 #define UKE_AUDIO_MIC_MAP_SEL_ADC3      1U
-#define UKE_AUDIO_MIC_MAP_DEFAULT       UKE_AUDIO_MIC_MAP_SEL_LEGACY
+#define UKE_AUDIO_MIC_MAP_DEFAULT       UKE_AUDIO_MIC_MAP_SEL_ADC3
 
 #define UKE_AUDIO_MIC_BIAS_FIX_LEGACY   0U
 #define UKE_AUDIO_MIC_BIAS_FIX_VENDOR   1U
-#define UKE_AUDIO_MIC_BIAS_FIX_DEFAULT  UKE_AUDIO_MIC_BIAS_FIX_LEGACY
+#define UKE_AUDIO_MIC_BIAS_FIX_DEFAULT  UKE_AUDIO_MIC_BIAS_FIX_VENDOR
 
 /* .51 frame-shape A/B: 0 = current 50x16 / SSP 3, 1 = vendor 4.8 MHz 50x2 / SSP 24. */
 #define UKE_AUDIO_MIC_FRAME_DEFAULT         0U
@@ -530,6 +530,27 @@ typedef struct _UKE_AR_ANSWER {
     UINT32 DataBytes;
     UINT32 TimestampLow;
 } UKE_AR_ANSWER;
+
+/* Match command responses separately from asynchronous READ/WRITE completions.
+ * Callers still check DSP Status. A successful map requires a nonzero handle. */
+int UkeArReplyMatches(UINT32 opcode, const UKE_AR_ANSWER *answer);
+
+typedef enum _UKE_AUDIO_GRAPH_STAGE {
+    UkeGraphClosed,
+    UkeGraphDeviceOpen,
+    UkeGraphStreamOpen,
+    UkeGraphDeviceStarted,
+    UkeGraphStreamStarted
+} UKE_AUDIO_GRAPH_STAGE;
+
+typedef struct _UKE_AUDIO_GRAPH_CMD {
+    UINT32 Opcode;
+    UINT32 Subgraph;
+} UKE_AUDIO_GRAPH_CMD;
+
+#define UKE_AUDIO_GRAPH_STEPS 4U
+UINT32 UkeAudioGraphCleanupPlan(UKE_AUDIO_GRAPH_STAGE stage, UINT32 device, UINT32 stream,
+                                UKE_AUDIO_GRAPH_CMD plan[UKE_AUDIO_GRAPH_STEPS]);
 
 #define UKE_AUDIO_DMA_RING_CHUNKS 8U
 typedef struct _UKE_AUDIO_DMA_PENDING {

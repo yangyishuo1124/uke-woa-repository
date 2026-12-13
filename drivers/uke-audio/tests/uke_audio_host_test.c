@@ -131,10 +131,10 @@ static void CheckMicMapSelection(void)
     UKE_AUDIO_MIC_MAP m;
     UINT32 sel;
 
-    CHECK(UKE_AUDIO_MIC_MAP_DEFAULT == UKE_AUDIO_MIC_MAP_SEL_LEGACY,
-          "MicMapSel default is 0 (legacy .42/.49 behavior)");
-    CHECK(UKE_AUDIO_MIC_BIAS_FIX_DEFAULT == UKE_AUDIO_MIC_BIAS_FIX_LEGACY,
-          "MicBiasFix default is 0 (legacy .42/.49 MICB registers)");
+    CHECK(UKE_AUDIO_MIC_MAP_DEFAULT == UKE_AUDIO_MIC_MAP_SEL_ADC3,
+          "MicMapSel default is 1 (vendor ADC3 port map)");
+    CHECK(UKE_AUDIO_MIC_BIAS_FIX_DEFAULT == UKE_AUDIO_MIC_BIAS_FIX_VENDOR,
+          "MicBiasFix default is 1 (vendor MICB3 TEST_CTL registers)");
 
     /* MicMapSel=0: the exact .42/.49 DMIC0 tuple and register values. */
     memset(&m, 0xAA, sizeof(m));
@@ -179,13 +179,13 @@ static void CheckMicMapSelection(void)
           UkeAudioMicSlaveBankBase(2U, 1U) == 0x0330U,
           "A/B audit offsets P3/P4/SlaveP1/SlaveP2 match the research table");
 
-    /* Unknown selectors fail closed to map 0, never to a guessed map. */
+    /* Unknown selectors fail closed to default map (ADC3), never to a guessed map. */
     sel = UkeAudioSelectMicMap(2U, &m);
-    CHECK(sel == 0U && m.SlavePort == 2U && m.MasterPort == 3U,
-          "MicMapSel=2 is rejected and falls back to the legacy map");
+    CHECK(sel == 1U && m.SlavePort == 1U && m.MasterPort == 4U,
+          "MicMapSel=2 is rejected and falls back to the default ADC3 map");
     sel = UkeAudioSelectMicMap(0xFFFFFFFFU, &m);
-    CHECK(sel == 0U && m.SlavePort == 2U && m.MasterPort == 3U,
-          "MicMapSel=0xFFFFFFFF is rejected and falls back to the legacy map");
+    CHECK(sel == 1U && m.SlavePort == 1U && m.MasterPort == 4U,
+          "MicMapSel=0xFFFFFFFF is rejected and falls back to the default ADC3 map");
     CHECK(UkeAudioSelectMicMap(UKE_AUDIO_MIC_MAP_SEL_ADC3, NULL) == 1U,
           "MicMapSel=1 is valid with a NULL out map");
     CHECK(UkeAudioMicMasterPortValue(NULL) == 0U, "Master port value with NULL map is 0");
@@ -197,8 +197,8 @@ static void CheckMicBiasWrites(void)
 
     CHECK(UkeAudioSelectMicBiasFix(0U) == 0U && UkeAudioSelectMicBiasFix(1U) == 1U,
           "MicBiasFix effective selector accepts only 0 and 1");
-    CHECK(UkeAudioSelectMicBiasFix(2U) == 0U && UkeAudioSelectMicBiasFix(0xFFFFFFFFU) == 0U,
-          "MicBiasFix unknown values fall back to legacy");
+    CHECK(UkeAudioSelectMicBiasFix(2U) == 1U && UkeAudioSelectMicBiasFix(0xFFFFFFFFU) == 1U,
+          "MicBiasFix unknown values fall back to default vendor");
 
     memset(w, 0xAA, sizeof(w));
     CHECK(UkeAudioBuildMicBiasWrites(UKE_AUDIO_MIC_BIAS_FIX_LEGACY, w) == 2U,
@@ -218,8 +218,8 @@ static void CheckMicBiasWrites(void)
 
     memset(w, 0xAA, sizeof(w));
     CHECK(UkeAudioBuildMicBiasWrites(9U, w) == 2U &&
-          w[0].Reg == 0x3072U && w[1].Reg == 0x3073U,
-          "Unknown MicBiasFix builds the legacy writes, not a guessed vendor pair");
+          w[0].Reg == 0x3071U && w[1].Reg == 0x3072U,
+          "Unknown MicBiasFix builds the default vendor writes");
     CHECK(UkeAudioBuildMicBiasWrites(UKE_AUDIO_MIC_BIAS_FIX_VENDOR, NULL) == 0U,
           "MicBiasFix builder with NULL output is safe");
 }
@@ -825,10 +825,10 @@ static void CheckDynamicSelectorRefresh(void)
           "Invalid selector values fail closed and request reinit back to safe defaults");
     CHECK(next.MicHpfBypass == 0U && next.MicHpfBypassRejected == 1U && next.MicHpfBypassRequested == 2U,
           "Invalid MicHpfBypass=2 fails closed to 0 with rejection flag");
-    CHECK(next.MicMapSel == 0U && next.MicMapRejected == 1U && next.MicMapSelRequested == 9U,
-          "Invalid MicMapSel fails closed to 0 with rejection flag");
-    CHECK(next.MicBiasFix == 0U && next.MicBiasFixRejected == 1U && next.MicBiasFixRequested == 5U,
-          "Invalid MicBiasFix fails closed to 0 with rejection flag");
+    CHECK(next.MicMapSel == 1U && next.MicMapRejected == 1U && next.MicMapSelRequested == 9U,
+          "Invalid MicMapSel fails closed to default 1 with rejection flag");
+    CHECK(next.MicBiasFix == 1U && next.MicBiasFixRejected == 1U && next.MicBiasFixRequested == 5U,
+          "Invalid MicBiasFix fails closed to default 1 with rejection flag");
     CHECK(next.MicFrameSel == 0U && next.MicFrameRejected == 1U &&
           next.MicSwrFrameEffective == UKE_AUDIO_MIC_SWR_FRAME_CFG,
           "Invalid MicFrameSel fails closed to default 50x16 frame shape");
@@ -1058,8 +1058,56 @@ static void CheckCaptureGraphAndVrmFixes(void)
     }
 }
 
+static void CheckGraphTransactions(void)
+{
+    UKE_AR_ANSWER ans = {0};
+    UKE_AUDIO_GRAPH_CMD plan[UKE_AUDIO_GRAPH_STEPS];
+    UINT32 i;
+    ans.Opcode = UKE_AR_OP_BASIC_RESULT;
+    ans.ResultOpcode = UKE_AR_OP_GRAPH_START;
+    CHECK(UkeArReplyMatches(UKE_AR_OP_GRAPH_START, &ans), "START ack");
+    CHECK(!UkeArReplyMatches(UKE_AR_OP_GRAPH_PREPARE, &ans), "wrong opcode cannot start a graph");
+    ans.ResultOpcode = UKE_AR_OP_MEM_MAP;
+    CHECK(!UkeArReplyMatches(UKE_AR_OP_MEM_MAP, &ans), "map cannot succeed without a handle");
+    ans.Status = 1U;
+    CHECK(UkeArReplyMatches(UKE_AR_OP_MEM_MAP, &ans), "map failure retains DSP status");
+    ans.Status = 0U;
+    ans.Opcode = UKE_AR_OP_MEM_MAP_DONE;
+    CHECK(!UkeArReplyMatches(UKE_AR_OP_MEM_MAP, &ans), "zero map handle");
+    ans.Handle = 3U;
+    CHECK(UkeArReplyMatches(UKE_AR_OP_MEM_MAP, &ans), "map response");
+    CHECK(!UkeArReplyMatches(UKE_AR_OP_MEM_UNMAP, &ans), "map is never an unmap ack");
+    ans.Opcode = UKE_AR_OP_WRITE_DONE;
+    CHECK(!UkeArReplyMatches(UKE_AR_OP_GRAPH_CLOSE, &ans), "PCM completion cannot confirm close");
+    ans.Opcode = UKE_AR_OP_PRM_REQUEST_DONE;
+    CHECK(UkeArReplyMatches(UKE_AR_OP_PRM_REQUEST, &ans), "dedicated PRM ack");
+    CHECK(!UkeArReplyMatches(UKE_AR_OP_PRM_RELEASE, &ans), "wrong PRM ack");
+
+    for (i = 0U; i <= UkeGraphStreamStarted; ++i) {
+        UINT32 n = UkeAudioGraphCleanupPlan((UKE_AUDIO_GRAPH_STAGE)i, 21U, 22U, plan);
+        CHECK(n == i, "partial graph undo count");
+        if (n >= 1U) {
+            CHECK(plan[n-1U].Opcode == UKE_AR_OP_GRAPH_CLOSE && plan[n-1U].Subgraph == 21U,
+                  "device closed last");
+        }
+        if (n >= 2U) {
+            CHECK(plan[n-2U].Opcode == UKE_AR_OP_GRAPH_CLOSE && plan[n-2U].Subgraph == 22U,
+                  "stream closed before device");
+        }
+        if (n >= 3U) {
+            CHECK(plan[n-3U].Opcode == UKE_AR_OP_GRAPH_STOP && plan[n-3U].Subgraph == 21U,
+                  "stop only a started device");
+        }
+        if (n == 4U) {
+            CHECK(plan[0].Opcode == UKE_AR_OP_GRAPH_STOP && plan[0].Subgraph == 22U,
+                  "stop running stream first");
+        }
+    }
+}
+
 int main(void)
 {
+    CheckGraphTransactions();
     FILE *f = fopen("../../firmware/fs19xx.fsm", "rb");
     UINT8 *fw = NULL;
     long sz = 0;
